@@ -3,6 +3,7 @@ import streamlit as st
 import pandas as pd
 import time
 import re
+import unicodedata
 
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
@@ -40,8 +41,7 @@ MONTH_END = date(2026, 12, 31)
 COLORS = {
     "Disponible": GREEN,
     "Occupée": RED,
-    "Réservée": ORANGE,
-    "À vérifier": GRAY
+    "Réservée": ORANGE
 }
 
 FLOORS = [
@@ -50,26 +50,7 @@ FLOORS = [
     "02 ER ETAGE"
 ]
 
-ROOMS = {
-    "RC": [
-        "1", "2", "3", "4", "5", "6"
-    ],
-
-    "01 ER ETAGE": [
-        "112/101", "101/102", "111/103",
-        "102/104", "110/105", "103/106",
-        "109/107", "104/108", "108/109",
-        "105/110", "107/111", "106/112"
-    ],
-
-    "02 ER ETAGE": [
-        "201/201", "212/202", "202/203",
-        "211/204", "203/205", "210/206",
-        "204/207", "209/208", "205/209",
-        "208/210", "206/211", "207/212"
-    ]
-}
-
+EXPECTED_COUNTS = {"RC": 6, "01 ER ETAGE": 12, "02 ER ETAGE": 12}
 
 # ==================================================
 # CUSTOM CSS
@@ -339,7 +320,7 @@ def read_worksheet(file_id, version, day):
         # Read only columns A to L
         for row in worksheet.iter_rows(
              min_row=1,
-             max_row=60,
+             max_row=120,
              max_col=12,
              values_only=True
         ):
@@ -394,187 +375,74 @@ def get_sheet_data(day):
 # FLOOR CLASSIFICATION
 # ==================================================
 
+def clean_text(value):
+    if value is None or pd.isna(value):
+        return ""
+    value = unicodedata.normalize("NFKC", str(value))
+    return "".join(c for c in value if unicodedata.category(c) != "Cf").strip()
+
+
+def normalize_room(value):
+    value = re.sub(r"\s+", "", clean_text(value))
+    parts = value.split("/")
+    if len(parts) not in (1, 2):
+        return ""
+    result = []
+    for part in parts:
+        if not re.fullmatch(r"[0-9]+(?:[.,]0+)?", part):
+            return ""
+        result.append(str(int(re.split(r"[.,]", part)[0])))
+    return "/".join(result)
+
+
 def get_etage(chambre):
-
-    chambre = str(chambre).strip()
-
-    if chambre in ROOMS["RC"]:
-
+    chambre = normalize_room(chambre)
+    if not chambre:
+        return None
+    number = int(chambre.split("/")[0])
+    if 1 <= number <= 6:
         return "RC"
-
-    if re.fullmatch(r"1\d{2}/1\d{2}", chambre):
-
+    if 100 <= number <= 199:
         return "01 ER ETAGE"
-
-    if re.fullmatch(r"2\d{2}/2\d{2}", chambre):
-
+    if 200 <= number <= 299:
         return "02 ER ETAGE"
+    return None
 
-    return "NON IDENTIFIE"
 
-
-# ==================================================
-# ROOM STATUS
-# ==================================================
-
-def get_statut(row, selected_date):
-
-    nom = str(
-        row.get("NOM CLIENTS", "")
-    ).strip()
-
-    reglement = str(
-        row.get("REGLEMENT DU JOUR", "")
-    ).strip().upper()
-
-    # Chambre réservée
-    if reglement == "RESA":
+def get_statut(row):
+    nom = clean_text(row.get("NOM CLIENTS"))
+    reglement = clean_text(row.get("REGLEMENT DU JOUR")).upper()
+    if "RESA" in reglement:
         return "Réservée"
-
-    # Chambre disponible
-    if nom == "":
-        return "Disponible"
-
-    # Chambre occupée, payée ou non payée
-    return "Occupée"
+    return "Occupée" if nom else "Disponible"
 
 
-# ==================================================
-# DATA CLEANING
-# ==================================================
-
-def clean_data(data, selected_date):
-
+def clean_data(data, selected_date=None):
     df = pd.DataFrame(data)
-
     if df.shape[0] < 7 or df.shape[1] < 12:
-
-        raise ValueError(
-            "Structure de la feuille incorrecte."
-        )
-
-    # Remove first 6 rows
+        raise ValueError("Structure de la feuille incorrecte.")
     df = df.iloc[6:, :12].reset_index(drop=True)
-
-    # Promote headers
-    df.columns = (
-        df.iloc[0]
-        .astype(str)
-        .str.replace(r"\s+", " ", regex=True)
-        .str.strip()
-    )
-
-    df = df.iloc[1:].reset_index(drop=True)
-
-    # Verify important columns
-    required_columns = [
-        "N° CHBRE",
-        "NOM CLIENTS",
-        "REGLEMENT DU JOUR"
-    ]
-
-    for col in required_columns:
-
+    df.columns = [re.sub(r"\s+", " ", clean_text(v)).upper() for v in df.iloc[0]]
+    df = df.iloc[1:].copy()
+    for col in ["N° CHBRE", "NOM CLIENTS", "REGLEMENT DU JOUR"]:
         if col not in df.columns:
-
-            raise ValueError(
-                f"Colonne introuvable : {col}"
-            )
-
-    # Replace empty values
-    df = df.fillna("")
-
-    # Clean all cells
-    df = df.apply(
-        lambda col: col.astype(str).str.strip()
-    )
-
-    # Remove RC, ETAGE, totals and other rows
-    df = df[
-        df["N° CHBRE"].str.fullmatch(
-            r"\d+(?:\s*/\s*\d+)?",
-            na=False
-        )
-    ].copy()
-
-    # Normalize room numbers
-    df["N° CHBRE"] = (
-        df["N° CHBRE"]
-        .str.replace(r"\s+", "", regex=True)
-    )
-
-    # Add floor column
-    df.insert(
-        1,
-        "ETAGE",
-        df["N° CHBRE"].apply(get_etage)
-    )
-
-    # Add room status
-    df["STATUT"] = df.apply(
-        lambda row: get_statut(
-            row,
-            selected_date
-        ),
-        axis=1
-    )
-
+            raise ValueError(f"Colonne introuvable : {col}")
+    df = df.apply(lambda col: col.map(clean_text))
+    # Normalize BEFORE filtering, including numeric Excel values like 1.0.
+    df["N° CHBRE"] = df["N° CHBRE"].map(normalize_room)
+    df.insert(1, "ETAGE", df["N° CHBRE"].map(get_etage))
+    df = df[df["ETAGE"].notna()].copy()
+    df["STATUT"] = df.apply(get_statut, axis=1) if not df.empty else pd.Series(dtype=str)
     return df.reset_index(drop=True)
 
 
-# ==================================================
-# VALIDATE ROOM INVENTORY
-# ==================================================
-
 def validate_rooms(df):
-
-    records = []
-
-    for floor, room_numbers in ROOMS.items():
-
-        for room in room_numbers:
-
-            matches = df[
-                df["N° CHBRE"] == room
-            ]
-
-            if matches.empty:
-
-                records.append({
-                    "N° CHBRE": room,
-                    "ETAGE": floor,
-                    "NOM CLIENTS": "",
-                    "STATUT": "À vérifier"
-                })
-
-                continue
-
-            # Priority 1: Reserved
-            reserved = matches[
-                matches["STATUT"] == "Réservée"
-            ]
-
-            # Priority 2: Occupied
-            occupied = matches[
-                matches["STATUT"] == "Occupée"
-            ]
-
-            if not reserved.empty:
-
-                record = reserved.iloc[0].to_dict()
-
-            elif not occupied.empty:
-
-                record = occupied.iloc[0].to_dict()
-
-            else:
-
-                record = matches.iloc[0].to_dict()
-
-            records.append(record)
-
-    return pd.DataFrame(records).fillna("")
-
+    # Keep actual source rooms only; never fabricate missing rooms.
+    # Preserve source order; duplicate IDs favor reservation, then occupancy.
+    priority = {"Disponible": 0, "Occupée": 1, "Réservée": 2}
+    ranked = df.assign(_priority=df["STATUT"].map(priority))
+    ranked = ranked.sort_values("_priority", ascending=False, kind="stable")
+    return ranked.drop_duplicates("N° CHBRE").sort_index().drop(columns="_priority").reset_index(drop=True)
 
 
 # ==================================================
@@ -800,10 +668,6 @@ def live_dashboard():
             (df["STATUT"] == "Réservée").sum()
         )
 
-        a_verifier = int(
-            (df["STATUT"] == "À vérifier").sum()
-        )
-
         taux = (
             (occupees + reservees) / total * 100
             if total > 0 else 0
@@ -855,28 +719,13 @@ def live_dashboard():
         # DATA QUALITY CHECK
         # ==========================================
 
-        if a_verifier > 0:
-
-            st.warning(
-                f"{a_verifier} chambre(s) à vérifier : "
-                "numéro manquant ou en double. "
-                "Non comptées comme disponibles."
-            )
-
-        unexpected = raw_df[
-            ~raw_df["N° CHBRE"].isin(
-                df["N° CHBRE"]
-            )
-        ]
-
-        if not unexpected.empty:
-
-            st.warning(
-                "Numéros inattendus : "
-                + ", ".join(
-                    unexpected["N° CHBRE"].unique()
-                )
-            )
+        for floor, expected in EXPECTED_COUNTS.items():
+            actual = int((df["ETAGE"] == floor).sum())
+            if actual != expected:
+                st.warning(f"{floor} : {actual} chambre(s) détectée(s) sur {expected} attendues. Vérifiez la feuille source avant de confirmer une disponibilité.")
+        duplicates = raw_df.loc[raw_df["N° CHBRE"].duplicated(keep=False), "N° CHBRE"].unique()
+        if len(duplicates):
+            st.warning("Numéros en double : " + ", ".join(duplicates))
 
         # ==========================================
         # OCCUPANCY BAR
@@ -913,11 +762,6 @@ def live_dashboard():
                     background:{ORANGE};
                 "></div>
 
-                <div style="
-                    width:{a_verifier/total*100}%;
-                    background:{GRAY};
-                "></div>
-
             </div>
             """)
 
@@ -939,8 +783,7 @@ def live_dashboard():
                     "Toutes",
                     "Disponible",
                     "Occupée",
-                    "Réservée",
-                    "À vérifier"
+                    "Réservée"
                 ],
                 horizontal=True,
                 key="room_status"
@@ -1058,10 +901,6 @@ def live_dashboard():
                 ● Réservée
             </span>
 
-            <span style="color:{GRAY}">
-                ● À vérifier
-            </span>
-
         </div>
         """)
 
@@ -1116,14 +955,7 @@ def live_dashboard():
                 room["STATUT"]
             )
 
-            if room["STATUT"] == "À vérifier":
-
-                st.warning(
-                    "Vérifiez cette chambre "
-                    "dans le fichier original."
-                )
-
-            elif room["STATUT"] == "Disponible":
+            if room["STATUT"] == "Disponible":
 
                 st.success(
                     "Cette chambre est sans client "
